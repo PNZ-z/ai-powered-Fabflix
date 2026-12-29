@@ -491,3 +491,16 @@ python3 scripts/eval/tool_eval.py --variant G1-T --cases queries \
 - 不声称 `G0`/`G2`/`G3`/MCP 有任何结果（未测/未实现），也不据未测项推断。
 - 不声称任何阈值、分母、用例集合或变体定义被调整（**均未调整**）；不声称 B1.5f 可被重跑后仍作盲测证据。
 - 不声称 B-① 已开始或已交付；不声称 #74 可关闭；不声称 #81 已关闭（**报告完成，PR 待建**）。
+
+---
+
+## 勘误（2026-12-10，B1.5g / issue #84 追加；**原数字与判定不变**）
+
+> 本节由 B1.5g（`docs/plans/b1-5g-routing-regression-fixes.md` `D-5`）在其实施后追加，依据 `.pi/artifacts/scout-b1-5g.md` 的只读分析（对 `main` @ `470dd95` 的 `scripts/eval/tool_eval.py`，并加载 pre-B1.5e `734eef5` 的 `extract_title` 对照）。**上文全部数字（`G1-T` 冷 24/30、`G1` 23/30 等）、6 条失败名单与 FAIL 判定均不改**；只更正根因描述。
+
+1. **`C12`/`C16` 的拒绝位置**（§4 第 3–4 行、§5.2、§7.1）：两条查询都不含英文动词，不经过 verb 捕获的 `GENRE_TITLE_WORDS`/`opens_clause` 守卫；它们走 **last-resort 分支**（marker `查`/`找`），被 B1.5e 新增的**首词类型守卫**（`first_token not in aliases`，当时约 `tool_eval.py:1148-1149`）拒绝。结论"B1.5e 回归"不变，位置更正。
+2. **`C17` 也是 B1.5e 回归**（§4 第 5 行、§7.2）：B1.5e 起 last-resort 只在 marker **之后**搜拉丁 run，而 `喜欢 Willow，想看 …` 的 marker `想看` 在片名之后；pre-B1.5e 整句搜索能返回 `Willow`。因此 6 条失败中 **3 条**（`C12`、`C16`、`C17`）是 B1.5e 回归，而不是 §0-2 所写的 2 条（`C17` 另缺 similar 信号，"中文喜欢未触发"的描述仍部分成立）。
+3. **`Western Union` 年份**（§7.1）：目录行 `FL23` 为 **1941 年**（F. Lang），与 fixture 一致；"1950 年的真片"为笔误。
+4. **§7.1 首条（约第 259 行）的描述不完整**：它把 B1.5e 的守卫描述为只加在 verb-pattern 捕获上，遗漏了 last-resort 分支的首词类型守卫——而后者才是 `C12`/`C16` 的实际拒绝点（见第 1 条）。
+
+修复与 seen 回归证据见 `docs/ai/reports/b1-5g-routing-regression-fixes.md`（**seen-regression only / not a gate result**）。

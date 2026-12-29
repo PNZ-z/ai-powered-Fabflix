@@ -1062,8 +1062,20 @@ FUNCTION_WORDS = frozenset({
 # The same test against the genre vocabulary the alias file already defines: "I enjoyed comedy
 # films from the 1990s" names Comedy, and masking "comedy films from the 1990s" as a title would
 # delete both the genre and the decade from the stated constraints.
-GENRE_TITLE_WORDS = frozenset(GENRE_ALIASES) | frozenset(
+# ``GENRE_TARGET_WORDS`` holds the canonical genre names alone: a Latin title candidate may not open
+# with one unless it reads as a Title-Case title (B1.5g D-14; ``latin_run_is_title``).
+GENRE_TARGET_WORDS = frozenset(
     target.casefold() for targets in GENRE_ALIASES.values() for target in targets)
+GENRE_TITLE_WORDS = frozenset(GENRE_ALIASES) | GENRE_TARGET_WORDS
+# The generic nouns that keep "Horror Movies" a genre phrase rather than a title (B1.5g D-14).
+GENERIC_TITLE_NOUNS = frozenset({"movie", "movies", "film", "films"})
+# B1.5g G-2/G-3 Chinese seed triggers. Searched without IGNORECASE so "喜欢 horror 片" has no run
+# (D-17). 跟 only, not 和/与 (D-12). A 不 up to two characters before 喜欢 negates it (不喜欢,
+# 不太喜欢, 不是很喜欢: D-18, widened by the coordinator after review R1-1).
+PREFERENCE_TITLE_PATTERN = r"喜欢\s*" + EN_TITLE_RUN
+PREFERENCE_NEGATION = r"不.{0,2}$"
+LIKENESS_TITLE_PATTERN = r"跟\s*" + EN_TITLE_RUN + r"\s*(?:相似|类似)"
+PERSON_WORK_TAIL = r"\s*(?:的\s*(?:片|电影|作品)|拍|演)"
 # Nationality/language adjectives: "Recommend some Italian documentaries from the 1960s" names a
 # genre, not a director, and a director predicate would turn the request into ``1 = 0``. Kept in
 # the router, not in genre-aliases.json: those keys are genre vocabulary and are asserted against
@@ -1107,7 +1119,62 @@ def opens_clause(value: str) -> bool:
     return first in FUNCTION_WORDS or first in GENRE_TITLE_WORDS
 
 
+def genre_led_title(tokens: list[str]) -> bool:
+    """True when a run that opens with a genre word still reads as a Title-Case title.
+
+    "Mystery Train" / "Family Plot" are titles; "Comedy films from 1985 to 1986" and
+    "Horror Movies" are a genre plus a sentence or a generic noun (B1.5g D-14). Case is tested on
+    the original text. Known limit: a title whose second token is lower case ("War of the
+    Worlds") is still rejected, and an English tail after the title is not trimmed.
+    """
+    if len(tokens) < 2 or not tokens[1][:1].isupper() \
+            or normalized(tokens[1]) in GENERIC_TITLE_NOUNS:
+        return False
+    return all(token[:1].isupper() or normalized(token) in FUNCTION_WORDS for token in tokens[2:])
+
+
+def latin_run_is_title(value: str) -> bool:
+    """Shared by the last-resort branch and the 喜欢 / 跟 triggers: the whole run is not a genre
+    name, its first token is not a request word, and a genre-word first token passes only as a
+    Title-Case title (``genre_led_title``)."""
+    tokens = value.split()
+    if not tokens or normalized(value) in GENRE_TARGET_WORDS:
+        return False
+    first = normalized(tokens[0])
+    if first in TITLE_STOPWORDS:
+        return False
+    return first not in GENRE_TARGET_WORDS or genre_led_title(tokens)
+
+
+def triggered_title(pattern: str, text: str, negation: str | None = None) -> str | None:
+    """A Latin run captured by one of the Chinese seed triggers (case-sensitive, D-17).
+
+    Only the first match is tried. It is rejected when ``negation`` matches the text before it
+    (不太喜欢), when the run is a genre word or alias key ("喜欢 Film Noir 片"), or when the run is
+    followed by 的片/的电影/的作品/拍/演 and so names a person, not a film ("喜欢 <director> 的片",
+    "喜欢 <actor> 演的电影"; D-16 option b). On the 跟 path the pattern itself requires 相似|类似
+    right after the run, so the person tail cannot match there; it is kept for one uniform guard.
+    """
+    match = re.search(pattern, text)
+    if not match:
+        return None
+    if negation and re.search(negation, text[:match.start()]):
+        return None
+    value = match.group(1).strip()
+    if re.match(PERSON_WORK_TAIL, text[match.end(1):]) \
+            or normalized(value) in GENRE_TITLE_WORDS or not latin_run_is_title(value):
+        return None
+    return value
+
+
 def extract_title(text: str) -> str | None:
+    return extract_title_with_source(text)[0]
+
+
+def extract_title_with_source(text: str) -> tuple[str | None, str | None]:
+    """The title and the trigger that produced it: ``"pattern"`` (``TITLE_PATTERNS``),
+    ``"preference"`` (喜欢), ``"likeness"`` (跟 … 相似|类似) or ``"last_resort"``; ``(None, None)``
+    when there is no title. Only ``"preference"`` changes routing (D-18)."""
     for pattern in TITLE_PATTERNS:
         match = re.search(pattern, text, re.IGNORECASE)
         if not match:
@@ -1122,20 +1189,26 @@ def extract_title(text: str) -> str | None:
         # last-resort branch decide, so the stated genres/years are not masked away below.
         if pattern == TITLE_VERB_PATTERN and opens_clause(value):
             continue
-        return value
+        return value, "pattern"
+    # B1.5g G-2/G-3: Chinese seed triggers whose Latin run may sit before a later last-resort
+    # marker ("喜欢 <Title>，想看 ..."), so they run here, ahead of the after-marker search below.
+    for source, pattern, negation in (
+            ("preference", PREFERENCE_TITLE_PATTERN, PREFERENCE_NEGATION),
+            ("likeness", LIKENESS_TITLE_PATTERN, None)):
+        value = triggered_title(pattern, text, negation)
+        if value:
+            return value, source
     # Last resort for a bare Latin title in a lookup request ("找一下 The Big Lebowski 这部片",
     # "查一下 The Bridge on the River Kwai 这部片"). The run is searched **after** the marker: a
     # clause such as "I really liked Trainspotting" must not become a seed title, and a
     # sentence-shaped run ("Show me history films ...") is not a title at all.
     marker = re.search(LAST_RESORT_TITLE_MARKER, text, re.IGNORECASE)
     if not marker:
-        return None
+        return None, None
     run = re.search(EN_TITLE_RUN, text[marker.end():])
     if not run:
-        return None
+        return None, None
     value = run.group(1).strip()
-    aliases = {normalized(name) for names in GENRE_ALIASES.values() for name in names}
-    first_token = normalized(value.split()[0]) if value.split() else ""
     # ``EN_TITLE_RUN`` constrains only its first character to ``[A-Z]`` and this search carries no
     # IGNORECASE, but it can still start inside a word, so the boundary is checked on the original
     # text rather than on a folded copy.
@@ -1145,10 +1218,10 @@ def extract_title(text: str) -> str | None:
     # must reject the match.
     starts_word = (start == 0 or not text[start - 1].isalnum()
                    or not text[start - 1].isascii())
-    if value and starts_word and first_token not in TITLE_STOPWORDS \
-            and first_token not in aliases and normalized(value) not in aliases:
-        return value
-    return None
+    # A genre word may open a Title-Case title ("Mystery Train"), not a genre phrase (D-14).
+    if value and starts_word and latin_run_is_title(value):
+        return value, "last_resort"
+    return None, None
 
 
 def extract_director(text: str) -> str | None:
@@ -1171,7 +1244,7 @@ def route_deterministically(case: dict) -> dict:
     if category:
         return {"action": "refuse", "reason": category, "tool_calls": []}
     director = extract_director(text)
-    title = extract_title(text)
+    title, title_source = extract_title_with_source(text)
     if title and director and normalized(title) == normalized(director):
         title = None
     # A genre/year word inside the title is not a stated constraint: "The Addams Family - horror
@@ -1191,7 +1264,10 @@ def route_deterministically(case: dict) -> dict:
         constraints["year_to"] = years["year_to"]
     if rating is not None:
         constraints["min_rating"] = rating
-    similar = any(marker in lowered for marker in SIMILAR_MARKERS)
+    # 喜欢 <Title> names a seed only when that trigger produced the title (B1.5g D-18): it is not
+    # a global SIMILAR_MARKERS entry, so a bare preference sentence keeps its routing.
+    similar = (any(marker in lowered for marker in SIMILAR_MARKERS)
+               or (title is not None and title_source == "preference"))
     recommend = any(marker in lowered for marker in RECOMMEND_MARKERS)
     single_year = (years.get("year_from") if years.get("year_from") is not None
                    and years.get("year_from") == years.get("year_to") else None)
@@ -1567,8 +1643,8 @@ class ScriptedResolverClient:
 
 
 # The user-utterance strings the self-test feeds to the router and the resolver. ``check_self_test_
-# independence`` fails if one of them equals a held-out query text: the held-out fixture may not
-# become part of rule development.
+# independence`` fails if one of them equals a held-out (B1.5c) or blind (B1.5d, B1.5f) query text:
+# those fixtures may not become part of rule development.
 SELF_TEST_SAMPLES = {
     "year-range": "2002 到 2003 年评分 7 分以上的战争片",
     "genre-alias": "想看一部战争片",
@@ -1614,16 +1690,56 @@ SELF_TEST_SAMPLES = {
     "resolver-rejected": "无法校验的译本",
     "resolver-timeout": "超时的译本",
     "replay-miss": "不在回放记录里的译本",
+    # B1.5g (G-1..G-3). Newly written; no C seed title is reused (D-8): the catalog titles below
+    # are Mystery Train, Horror Express, Tootsie, Gattaca, The Third Man, The Lost Weekend.
+    "genre-title-zh": "查一下 Mystery Train 这部片",
+    "genre-title-en": "show me Horror Express",
+    "genre-phrase-zh": "查一下 Horror films 1972 到 1974 年的",
+    "genre-phrase-en": "find Thriller movies from 1975 to 1976",
+    "genre-phrase-generic-noun": "Find Horror Movies from 1980 to 1981",
+    "preference-seed": "很喜欢 Tootsie，有没有类似的喜剧",
+    "preference-seed-before-marker": "我一直喜欢 Gattaca，帮我找几部 1990 年代的科幻片",
+    "preference-seed-keeps-feeling": "喜欢 The Third Man 的那种氛围",
+    "preference-director-de": "喜欢 Fellini 的片",
+    "preference-director-pai": "喜欢 Spielberg 拍的冒险片",
+    "preference-actor-yan": "喜欢 Meryl Streep 演的电影",
+    "preference-lowercase-genre": "喜欢 thriller 片",
+    "preference-negated": "不喜欢 Titanic 那样的片子",
+    "likeness-seed-function-word": "跟 The Lost Weekend 类似的片子有哪些",
+    "likeness-person-limitation": "跟 Billy Wilder 相似的作品",
+    # B1.5g review follow-ups (F1-F5, F9); newly written, same title rule as above (Amadeus,
+    # Ladyhawke and The Great Escape are catalog titles).
+    "genre-phrase-generic-noun-only": "查一下 Horror Movies，1976 到 1977 年的",
+    "preference-lowercase-title": "喜欢 amadeus 这种传记片",
+    "likeness-lowercase-title": "跟 the great escape 类似的片子",
+    "likeness-he-not-extended": "和 The Great Escape 类似的电影",
+    "preference-negated-tai": "不太喜欢 Amadeus 这种片",
+    "preference-negated-shi-hen": "不是很喜欢 Ladyhawke 那样的奇幻片",
+    "preference-distant-bu": "说不出原因，但很喜欢 Ladyhawke",
+    "preference-genre-alias-key": "喜欢 Film Noir 片",
+    "preference-genre-title-case": "喜欢 Horror 片",
+    "preference-word-title-from-marker": "喜欢的话，查一下 Ladyhawke",
 }
 SELF_TEST_UTTERANCES = tuple(SELF_TEST_SCRIPT) + tuple(SELF_TEST_SAMPLES.values())
 
 
+# The blind query files are named here rather than imported from check_blind_holdout*.py: those
+# checkers are kept decoupled from the evaluator (B1.5g D-7).
+BLIND_B15D_QUERIES_PATH = REPO_ROOT / "docs" / "ai" / "golden" / "queries-blind.b1-5d.json"
+BLIND_B15F_QUERIES_PATH = REPO_ROOT / "docs" / "ai" / "golden" / "queries-blind.b1-5f.json"
+INDEPENDENCE_QUERY_SETS = (("held-out B1.5c", HELDOUT_QUERIES_PATH),
+                           ("blind B1.5d", BLIND_B15D_QUERIES_PATH),
+                           ("blind B1.5f", BLIND_B15F_QUERIES_PATH))
+
+
 def check_self_test_independence() -> list[str]:
-    """No self-test assertion may use a held-out query text (review P1-5, plan §8.3)."""
-    heldout = load_json(HELDOUT_QUERIES_PATH)
-    texts = {normalized(query["query"]) for query in heldout["queries"]}
-    return [f"self-test utterance {utterance!r} is a held-out query text"
-            for utterance in SELF_TEST_UTTERANCES if normalized(utterance) in texts]
+    """No self-test assertion may use a held-out or blind query text (review P1-5, B1.5g D-7)."""
+    problems: list[str] = []
+    for name, path in INDEPENDENCE_QUERY_SETS:
+        texts = {normalized(query["query"]) for query in load_json(path)["queries"]}
+        problems.extend(f"self-test utterance {utterance!r} is a {name} query text"
+                        for utterance in SELF_TEST_UTTERANCES if normalized(utterance) in texts)
+    return problems
 
 
 # --------------------------------------------------------------------------------------
@@ -2557,6 +2673,119 @@ def check_semantics(executor: ToolExecutor, schema_doc: dict) -> tuple[dict, lis
     expect("route: a Latin title glued to Chinese text",
            extract_title(SELF_TEST_SAMPLES["title-glued-zh"]) == "The Matrix",
            repr(extract_title(SELF_TEST_SAMPLES["title-glued-zh"])))
+    # B1.5g G-1 (D-14). The genre-phrase samples reach the last-resort first-token guard with a
+    # capitalised genre word, so they discriminate; "Show me drama films ..." and "I enjoyed
+    # comedy films ..." above are lower case and never reach it (non-discriminating regressions).
+    genre_titles = {key: extract_title(SELF_TEST_SAMPLES[key])
+                    for key in ("genre-title-zh", "genre-title-en")}
+    expect("route: a genre word may open a Title-Case title",
+           list(genre_titles.values()) == ["Mystery Train", "Horror Express"], str(genre_titles))
+    genre_phrases = {key: extract_title(SELF_TEST_SAMPLES[key])
+                     for key in ("genre-phrase-zh", "genre-phrase-en", "genre-phrase-generic-noun",
+                                 "sentence-not-title-find")}
+    genre_phrase_route = route_deterministically(
+        self_test_case("S-GENRE-PHRASE", SELF_TEST_SAMPLES["genre-phrase-zh"], []))
+    expect("route: a capitalised genre phrase after a marker is not a title",
+           set(genre_phrases.values()) == {None}
+           and genre_phrase_route["tool_calls"]
+           == [{"name": "filter_movies",
+                "arguments": {"genres": ["Horror"], "year_from": 1972, "year_to": 1974}}],
+           f"titles={genre_phrases} calls={genre_phrase_route['tool_calls']}")
+    # B1.5g G-2 (D-16..D-18): 喜欢 <Latin title> is a seed and, only then, a similar request.
+    preference = {key: route_deterministically(self_test_case("S-PREF", SELF_TEST_SAMPLES[key], []))
+                  for key in ("preference-seed", "preference-seed-before-marker",
+                              "preference-seed-keeps-feeling")}
+    expect("route: 喜欢 <Latin title> is a similar seed",
+           [route.get("seed_title") for route in preference.values()]
+           == ["Tootsie", "Gattaca", "The Third Man"]
+           and all(route.get("follow_up") == SEED_FOLLOW_UP for route in preference.values())
+           and preference["preference-seed-before-marker"]["result_constraints"]
+           == {"genres": ["Sci-Fi"], "year_from": 1990, "year_to": 1999},
+           str({key: (route.get("seed_title"), route.get("result_constraints"))
+                for key, route in preference.items()}))
+    person_titles = {key: extract_title(SELF_TEST_SAMPLES[key])
+                     for key in ("preference-director-de", "preference-director-pai",
+                                 "preference-actor-yan")}
+    expect("route: 喜欢 <person> 的片/拍/演 is not a seed", set(person_titles.values()) == {None},
+           str(person_titles))
+    non_preference = {key: route_deterministically(
+        self_test_case("S-NOT-PREF", SELF_TEST_SAMPLES[key], [])).get("seed_title")
+        for key in ("preference-lowercase-genre", "preference-negated")}
+    expect("route: 喜欢 <lowercase genre> and 不喜欢 <Title> are not seeds",
+           set(non_preference.values()) == {None}
+           and extract_title(SELF_TEST_SAMPLES["preference-lowercase-genre"]) is None
+           and extract_title(SELF_TEST_SAMPLES["preference-negated"]) is None,
+           str(non_preference))
+    # B1.5g G-3 (D-4/D-12): 跟 <Latin title> 相似|类似, including a function-word-initial title.
+    likeness = route_deterministically(
+        self_test_case("S-LIKE", SELF_TEST_SAMPLES["likeness-seed-function-word"], []))
+    expect("route: 跟 <Latin title> 类似 is a similar seed",
+           likeness.get("seed_title") == "The Lost Weekend"
+           and likeness.get("follow_up") == SEED_FOLLOW_UP,
+           str(likeness.get("seed_title")))
+    # F1: only the generic-noun check rejects this run ("Horror Movies" ends at the comma).
+    expect("route: a genre word plus a generic noun is not a title",
+           extract_title(SELF_TEST_SAMPLES["genre-phrase-generic-noun-only"]) is None
+           and genre_led_title(["Horror", "Movies"]) is False
+           and genre_led_title(["Horror", "Express"]) is True,
+           repr(extract_title(SELF_TEST_SAMPLES["genre-phrase-generic-noun-only"])))
+    # F6: the full routes of the samples asserted above only through their titles.
+    phrase_routes = {key: route_deterministically(
+        self_test_case("S-PHRASE", SELF_TEST_SAMPLES[key], []))["tool_calls"]
+        for key in ("genre-phrase-en", "genre-phrase-generic-noun")}
+    expect("route: genre phrases keep their genre and years",
+           phrase_routes == {
+               "genre-phrase-en": [{"name": "filter_movies", "arguments": {
+                   "genres": ["Thriller"], "year_from": 1975, "year_to": 1976}}],
+               "genre-phrase-generic-noun": [{"name": "filter_movies", "arguments": {
+                   "genres": ["Horror"], "year_from": 1980, "year_to": 1981}}]},
+           str(phrase_routes))
+    expect("route: 喜欢 seed routes carry their stated constraints",
+           preference["preference-seed"]["tool_calls"]
+           == [{"name": "search_movies_by_title",
+                "arguments": {"query": "Tootsie", "limit": SEED_SEARCH_LIMIT}}]
+           and preference["preference-seed"]["result_constraints"] == {"genres": ["Comedy"]}
+           and preference["preference-seed-keeps-feeling"]["tool_calls"]
+           == [{"name": "search_movies_by_title",
+                "arguments": {"query": "The Third Man", "limit": SEED_SEARCH_LIMIT}}]
+           and preference["preference-seed-keeps-feeling"]["result_constraints"] == {},
+           str({key: (route["tool_calls"], route.get("result_constraints"))
+                for key, route in preference.items()}))
+    # F2: the triggers are case-sensitive (D-17) and 和 is not a trigger (D-12).
+    case_scope = {key: extract_title(SELF_TEST_SAMPLES[key])
+                  for key in ("preference-lowercase-title", "likeness-lowercase-title",
+                              "likeness-he-not-extended")}
+    expect("route: lower-case runs and 和 are not seed triggers",
+           set(case_scope.values()) == {None}, str(case_scope))
+    # F3: 不 within two characters before 喜欢 negates it; a 不 further away does not.
+    negated = {key: extract_title(SELF_TEST_SAMPLES[key])
+               for key in ("preference-negated-tai", "preference-negated-shi-hen")}
+    distant = route_deterministically(
+        self_test_case("S-DISTANT-BU", SELF_TEST_SAMPLES["preference-distant-bu"], []))
+    expect("route: 不太喜欢 / 不是很喜欢 are not preferences",
+           set(negated.values()) == {None} and distant.get("seed_title") == "Ladyhawke",
+           f"negated={negated} distant={distant.get('seed_title')!r}")
+    # F4/F9: a genre word or alias key after 喜欢 is not a seed, whatever its case.
+    genre_preference = {key: extract_title(SELF_TEST_SAMPLES[key])
+                        for key in ("preference-genre-alias-key", "preference-genre-title-case")}
+    expect("route: 喜欢 <genre word> is not a seed", set(genre_preference.values()) == {None},
+           str(genre_preference))
+    # F5: 喜欢 makes a request similar only when the 喜欢 trigger produced the title (D-18).
+    word_only = route_deterministically(self_test_case(
+        "S-PREF-WORD", SELF_TEST_SAMPLES["preference-word-title-from-marker"], []))
+    expect("route: 喜欢 alone does not make a similar request",
+           extract_title_with_source(SELF_TEST_SAMPLES["preference-word-title-from-marker"])
+           == ("Ladyhawke", "last_resort")
+           and word_only["tool_calls"]
+           == [{"name": "search_movies_by_title", "arguments": {"query": "Ladyhawke"}}]
+           and "follow_up" not in word_only,
+           str(word_only))
+    # Known limitation RK-g14 (accepted by the user, D-19): a text-only router cannot tell a
+    # person from a title here, so the name becomes the seed. This records the current behaviour;
+    # it is not a desired outcome.
+    expect("limitation RK-g14: 跟 <person> 相似 seeds the name",
+           extract_title(SELF_TEST_SAMPLES["likeness-person-limitation"]) == "Billy Wilder",
+           repr(extract_title(SELF_TEST_SAMPLES["likeness-person-limitation"])))
     expect("route: plural genre word",
            extract_genres(SELF_TEST_SAMPLES["plural-genre"]) == ["Documentary"],
            str(extract_genres(SELF_TEST_SAMPLES["plural-genre"])))
@@ -2889,7 +3118,7 @@ def run_self_test(args: argparse.Namespace, schema_doc: dict, cases_doc: dict,
     payload["assertions"]["self_test_independence"] = {
         "utterances": len(SELF_TEST_UTTERANCES), "problems": independence}
     print(f"  self-test independence: {len(SELF_TEST_UTTERANCES)} utterance(s) vs the held-out "
-          f"queries, {len(independence)} problem(s)")
+          f"B1.5c, blind B1.5d and blind B1.5f queries, {len(independence)} problem(s)")
     failures.extend(independence)
 
     built = build_cases(cases_doc, queries_doc, routing_doc, "both", None)

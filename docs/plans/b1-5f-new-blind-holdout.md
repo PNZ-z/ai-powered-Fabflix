@@ -347,3 +347,14 @@ Wilson 95%（`z = 1.96`，实数）：`27/30 = 90.0% [74.4%, 96.5%]`、`28/30 = 
 3. **B1.5f 数字冻结**；任何重跑只能标为 seen 回归。
 4. **issue**：#81 = 报告完成 / PR 待建（可在 PR 合并后关闭）；**#74 保持 OPEN**；**B-① 未开始**。
 
+
+### 11.8 勘误（2026-12-10，B1.5g / issue #84 追加；**原数字与判定不变**）
+
+依据 `.pi/artifacts/scout-b1-5g.md`（B1.5g 计划 `D-5`）。§11.1–§11.7 的数字、失败名单与 FAIL 结论不改，只更正根因描述：
+
+1. §11.1 / §11.3 的 `C12`/`C16`：拒绝点是 last-resort 分支的**首词类型守卫**（B1.5e 新增，当时约 `tool_eval.py:1148-1149`），不是 verb 捕获的 `GENRE_TITLE_WORDS`/`opens_clause`。
+2. §11.1 / §11.3 的 `C17`：同为 **B1.5e 回归**（after-marker-only 搜索，marker `想看` 在片名之后），故 B1.5e 回归共 **3 条**（`C12`/`C16`/`C17`），不是 2 条。
+3. `Western Union` 目录年份为 **1941**（`FL23`），报告 §7.1 的 "1950" 为笔误。
+4. 报告 §7.1 首条（约第 259 行）把 B1.5e 守卫描述为只作用于 verb 捕获，遗漏了 last-resort 首词守卫。
+
+修复见 `docs/plans/b1-5g-routing-regression-fixes.md` §15 与 `docs/ai/reports/b1-5g-routing-regression-fixes.md`（seen-regression only / not a gate result）。
